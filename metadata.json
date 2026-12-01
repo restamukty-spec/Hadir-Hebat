@@ -1,0 +1,6 @@
+{
+  "name": "Hadir Hebat",
+  "description": "Absensi Wajah, Lokasi & G7KAIH — Aplikasi Web Desktop tersinkronisasi real-time dengan Hadir Hebat Android.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
