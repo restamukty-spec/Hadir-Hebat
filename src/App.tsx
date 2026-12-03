@@ -1,4 +1,5 @@
 import React, { Component, useEffect, useMemo, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import { AlertTriangle } from 'lucide-react';
 import { AccountManagementView } from './components/AccountManagementView';
 import { AdminDashboard } from './components/AdminDashboard';
@@ -510,6 +511,7 @@ export default function App() {
           </>
         )}
       </AppShell>
+      <Analytics />
     </AppErrorBoundary>
   );
 }
