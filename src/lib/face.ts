@@ -24,6 +24,171 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return Math.max(0, Math.min(1, dot / denom));
 }
 
+export interface LiveFaceDetectionResult {
+  detected: boolean;
+  centered: boolean;
+  reason: string;
+  descriptor: number[];
+  box?: { x: number; y: number; width: number; height: number };
+}
+
+/**
+ * Detects whether a live human face is present & centered in the webcam frame.
+ * Uses Chromium's FaceDetector API when available, with a deterministic
+ * YCbCr skin-tone + facial edge-energy + luminance variance fallback for all browsers.
+ */
+export async function detectLiveFaceInVideo(
+  video: HTMLVideoElement
+): Promise<LiveFaceDetectionResult> {
+  const vw = video.videoWidth || 0;
+  const vh = video.videoHeight || 0;
+  if (!vw || !vh || video.readyState < 2) {
+    return { detected: false, centered: false, reason: 'Menunggu feed kamera...', descriptor: [] };
+  }
+
+  // Try native Chromium FaceDetector API first
+  const WinAny = window as unknown as {
+    FaceDetector?: new (opts?: { fastMode?: boolean; maxDetectedFaces?: number }) => {
+      detect: (src: CanvasImageSource) => Promise<Array<{ boundingBox: DOMRectReadOnly }>>;
+    };
+  };
+
+  let nativeBox: { x: number; y: number; width: number; height: number } | undefined;
+  let nativeChecked = false;
+  if (WinAny.FaceDetector) {
+    try {
+      const detector = new WinAny.FaceDetector({ fastMode: true, maxDetectedFaces: 1 });
+      const faces = await detector.detect(video);
+      nativeChecked = true;
+      if (faces.length > 0) {
+        const b = faces[0].boundingBox;
+        nativeBox = { x: b.x, y: b.y, width: b.width, height: b.height };
+      }
+    } catch {
+      nativeChecked = false;
+    }
+  }
+
+  // Analyze center oval region on a small offscreen canvas
+  const sw = 120;
+  const sh = 90;
+  const work = document.createElement('canvas');
+  work.width = sw;
+  work.height = sh;
+  const ctx = work.getContext('2d');
+  if (!ctx) {
+    return { detected: false, centered: false, reason: 'Canvas tidak tersedia.', descriptor: [] };
+  }
+  ctx.drawImage(video, 0, 0, sw, sh);
+  const data = ctx.getImageData(0, 0, sw, sh).data;
+
+  // Oval region in center: cx = 60, cy = 43, rx = 24, ry = 32
+  const cx = sw * 0.5;
+  const cy = sh * 0.48;
+  const rx = sw * 0.2;
+  const ry = sh * 0.35;
+
+  let ovalCount = 0;
+  let skinCount = 0;
+  let lumSum = 0;
+  let lumSqSum = 0;
+  let edgeSum = 0;
+
+  for (let y = 4; y < sh - 4; y++) {
+    for (let x = 4; x < sw - 4; x++) {
+      const dx = (x - cx) / rx;
+      const dy = (y - cy) / ry;
+      if (dx * dx + dy * dy <= 1.0) {
+        const idx = (y * sw + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+        const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+        const Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+
+        ovalCount++;
+        lumSum += Y;
+        lumSqSum += Y * Y;
+
+        if (Y > 45 && Y < 240 && Cb >= 75 && Cb <= 132 && Cr >= 130 && Cr <= 178) {
+          skinCount++;
+        }
+
+        // Local vertical & horizontal contrast (facial features: eyes, nose, mouth)
+        const rightIdx = (y * sw + (x + 1)) * 4;
+        const downIdx = ((y + 1) * sw + x) * 4;
+        const yRight = 0.299 * data[rightIdx] + 0.587 * data[rightIdx + 1] + 0.114 * data[rightIdx + 2];
+        const yDown = 0.299 * data[downIdx] + 0.587 * data[downIdx + 1] + 0.114 * data[downIdx + 2];
+        edgeSum += Math.abs(Y - yRight) + Math.abs(Y - yDown);
+      }
+    }
+  }
+
+  const meanLum = lumSum / (ovalCount || 1);
+  const variance = lumSqSum / (ovalCount || 1) - meanLum * meanLum;
+  const stdDev = Math.sqrt(Math.max(0, variance));
+  const skinRatio = skinCount / (ovalCount || 1);
+  const meanEdge = edgeSum / (ovalCount || 1);
+
+  // Compute cropped descriptor for stability + matching
+  const cropSize = Math.min(vw, vh) * 0.68;
+  const sx = nativeBox
+    ? Math.max(0, Math.min(vw - nativeBox.width, nativeBox.x - nativeBox.width * 0.15))
+    : (vw - cropSize) / 2;
+  const sy = nativeBox
+    ? Math.max(0, Math.min(vh - nativeBox.height, nativeBox.y - nativeBox.height * 0.15))
+    : (vh - cropSize) / 2.2;
+  const sSize = nativeBox
+    ? Math.min(vw, vh, Math.max(nativeBox.width, nativeBox.height) * 1.3)
+    : cropSize;
+
+  const cropCanvas = document.createElement('canvas');
+  cropCanvas.width = 64;
+  cropCanvas.height = 64;
+  const cropCtx = cropCanvas.getContext('2d');
+  if (cropCtx) {
+    cropCtx.drawImage(video, sx, sy, sSize, sSize, 0, 0, 64, 64);
+  }
+  const descriptor = cropCtx ? extractDescriptorFromCanvas(cropCanvas) : [];
+
+  if (nativeChecked) {
+    if (!nativeBox) {
+      return { detected: false, centered: false, reason: 'Posisikan wajah di tengah bingkai', descriptor };
+    }
+    const faceCenterX = nativeBox.x + nativeBox.width / 2;
+    const faceCenterY = nativeBox.y + nativeBox.height / 2;
+    const isCentered =
+      nativeBox.width >= vw * 0.16 &&
+      Math.abs(faceCenterX - vw / 2) <= vw * 0.25 &&
+      Math.abs(faceCenterY - vh / 2) <= vh * 0.28;
+    return {
+      detected: true,
+      centered: isCentered,
+      reason: isCentered ? 'Wajah terdeteksi' : 'Dekatkan & pusatkan wajah ke tengah bingkai',
+      descriptor,
+      box: nativeBox,
+    };
+  }
+
+  if (meanLum < 38) {
+    return { detected: false, centered: false, reason: 'Pencahayaan terlalu gelap', descriptor };
+  }
+  if (stdDev < 12 || meanEdge < 5.5) {
+    return { detected: false, centered: false, reason: 'Arahkan wajah ke kamera', descriptor };
+  }
+  if (skinRatio < 0.22) {
+    return { detected: false, centered: false, reason: 'Posisikan wajah di dalam bingkai oval', descriptor };
+  }
+
+  return {
+    detected: true,
+    centered: true,
+    reason: 'Wajah terdeteksi',
+    descriptor,
+  };
+}
+
 async function detectFaceCrop(
   source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   sw: number,

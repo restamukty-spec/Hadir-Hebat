@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { serverTimestamp } from 'firebase/firestore';
-import { Camera, CheckCircle2, ScanFace, Search, Trash2, UserCheck, VideoOff } from 'lucide-react';
+import { Camera, CheckCircle2, RefreshCw, Search, Trash2, UserCheck, VideoOff } from 'lucide-react';
 import { playFaceEnrollSound } from '../lib/audio';
-import { captureFaceFromVideo, normalizeImageSrc } from '../lib/face';
+import {
+  captureFaceFromVideo,
+  cosineSimilarity,
+  detectLiveFaceInVideo,
+  normalizeImageSrc,
+} from '../lib/face';
 import type { Account } from '../types/models';
 
 interface FaceEnrollmentViewProps {
@@ -11,6 +16,8 @@ interface FaceEnrollmentViewProps {
   onBack?: () => void;
 }
 
+const REQUIRED_STABLE_FRAMES = 3;
+
 export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
   accounts,
   onSaveAccount,
@@ -18,17 +25,26 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const prevDescriptorRef = useRef<number[]>([]);
+  const stableCountRef = useRef(0);
+  const savingRef = useRef(false);
 
   const [selectedClass, setSelectedClass] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ENROLLED' | 'UNENROLLED'>('ALL');
   const [search, setSearch] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [cameraOn, setCameraOn] = useState(false);
+  const [autoArmed, setAutoArmed] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [liveHint, setLiveHint] = useState('Pilih siswa untuk memulai perekaman otomatis');
+  const [stabilityStep, setStabilityStep] = useState(0);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const students = useMemo(
-    () => accounts.filter((a) => a.role === 'SISWA' && a.active !== false).sort((a, b) => a.fullName.localeCompare(b.fullName)),
+    () =>
+      accounts
+        .filter((a) => a.role === 'SISWA' && a.active !== false)
+        .sort((a, b) => a.fullName.localeCompare(b.fullName)),
     [accounts]
   );
 
@@ -53,6 +69,12 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
     [students, selectedStudentId]
   );
 
+  const resetStability = () => {
+    prevDescriptorRef.current = [];
+    stableCountRef.current = 0;
+    setStabilityStep(0);
+  };
+
   const stopCamera = () => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -60,10 +82,15 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
     }
     if (videoRef.current) videoRef.current.srcObject = null;
     setCameraOn(false);
+    setAutoArmed(false);
+    resetStability();
   };
 
   const startCamera = async () => {
-    stopCamera();
+    if (streamRef.current) {
+      setCameraOn(true);
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
@@ -82,30 +109,103 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
 
   useEffect(() => () => stopCamera(), []);
 
-  const handleCaptureAndEnroll = async () => {
-    if (!selectedStudent || !videoRef.current || !cameraOn) return;
-    setSaving(true);
+  // Automatically arm & open camera when selecting a student without enrolled face
+  const handleSelectStudent = (student: Account) => {
+    setSelectedStudentId(student.id);
     setFeedback(null);
-    try {
-      const { facePhotoBase64, faceEmbedding } = await captureFaceFromVideo(videoRef.current);
-      await onSaveAccount(
-        {
-          ...selectedStudent,
-          faceEnrolled: true,
-          faceEmbedding: faceEmbedding.slice(0, 128),
-          facePhotoBase64,
-          faceUpdatedAt: serverTimestamp(),
-        },
-        selectedStudent.id
-      );
-      playFaceEnrollSound();
-      setFeedback(`Wajah biometrik ${selectedStudent.fullName} (${selectedStudent.identityNumber}) berhasil direkam dan disinkronkan.`);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Gagal merekam wajah.');
-    } finally {
-      setSaving(false);
+    resetStability();
+    if (!student.faceEnrolled) {
+      setAutoArmed(true);
+      setLiveHint('Mendeteksi wajah otomatis...');
+      if (!cameraOn) {
+        startCamera();
+      }
+    } else {
+      setAutoArmed(false);
+      setLiveHint('Wajah siswa ini sudah terekam (Mode Anti-Tertukar).');
     }
   };
+
+  // Automatic hands-free face capture loop (no manual capture/scan button)
+  useEffect(() => {
+    if (!cameraOn || !autoArmed || !selectedStudent) return;
+
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      if (cancelled || savingRef.current || !videoRef.current) return;
+
+      const detection = await detectLiveFaceInVideo(videoRef.current);
+      if (cancelled) return;
+
+      if (!detection.detected || !detection.centered) {
+        resetStability();
+        setLiveHint(detection.reason);
+        return;
+      }
+
+      const prev = prevDescriptorRef.current;
+      const isSteady =
+        prev.length === 0 || cosineSimilarity(prev, detection.descriptor) >= 0.93;
+
+      prevDescriptorRef.current = detection.descriptor;
+
+      if (!isSteady) {
+        stableCountRef.current = 1;
+        setStabilityStep(1);
+        setLiveHint('Wajah terdeteksi — harap diam sebentar (1/3)...');
+        return;
+      }
+
+      stableCountRef.current += 1;
+      const step = Math.min(REQUIRED_STABLE_FRAMES, stableCountRef.current);
+      setStabilityStep(step);
+
+      if (step < REQUIRED_STABLE_FRAMES) {
+        setLiveHint(`Wajah stabil — merekam otomatis (${step}/${REQUIRED_STABLE_FRAMES})...`);
+        return;
+      }
+
+      // Trigger automatic capture & save
+      savingRef.current = true;
+      setSaving(true);
+      setLiveHint('Menyimpan data biometrik wajah...');
+      try {
+        const { facePhotoBase64, faceEmbedding } = await captureFaceFromVideo(videoRef.current);
+        await onSaveAccount(
+          {
+            ...selectedStudent,
+            faceEnrolled: true,
+            faceEmbedding: faceEmbedding.slice(0, 128),
+            facePhotoBase64,
+            faceUpdatedAt: serverTimestamp(),
+          },
+          selectedStudent.id
+        );
+        if (!cancelled) {
+          playFaceEnrollSound();
+          setAutoArmed(false);
+          resetStability();
+          setLiveHint('Perekaman otomatis selesai.');
+          setFeedback(
+            `Wajah biometrik ${selectedStudent.fullName} (${selectedStudent.identityNumber}) berhasil direkam otomatis.`
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          resetStability();
+          setFeedback(err instanceof Error ? err.message : 'Gagal merekam wajah.');
+        }
+      } finally {
+        savingRef.current = false;
+        if (!cancelled) setSaving(false);
+      }
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [cameraOn, autoArmed, selectedStudent, onSaveAccount]);
 
   const handleDeleteFace = async (student: Account) => {
     setSaving(true);
@@ -120,9 +220,23 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
         },
         student.id
       );
-      setFeedback(`Data wajah ${student.fullName} telah dihapus untuk mencegah tertukar.`);
+      setFeedback(`Data wajah ${student.fullName} telah dihapus. Pilih siswa untuk merekam ulang otomatis.`);
+      if (selectedStudent?.id === student.id) {
+        resetStability();
+        setAutoArmed(true);
+        if (!cameraOn) startCamera();
+      }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const selectNextUnenrolled = () => {
+    const next = filteredStudents.find((s) => !s.faceEnrolled && s.id !== selectedStudentId);
+    if (next) {
+      handleSelectStudent(next);
+    } else {
+      setFeedback('Semua siswa pada daftar ini sudah memiliki data wajah terekam.');
     }
   };
 
@@ -132,7 +246,7 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
         <div>
           <h2 className="font-display text-2xl font-bold">Kelola Wajah Biometrik Siswa</h2>
           <p className="text-sm text-[#42524C] dark:text-[#A6B8B1]">
-            Rekam embedding wajah 128-dimensi & foto anti-tertukar untuk presensi otomatis.
+            Perekaman wajah otomatis tanpa tombol pindai — arahkan wajah siswa ke bingkai oval kamera.
           </p>
         </div>
         {onBack && (
@@ -187,7 +301,7 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
               return (
                 <div
                   key={s.id}
-                  onClick={() => setSelectedStudentId(s.id)}
+                  onClick={() => handleSelectStudent(s)}
                   className={`py-3 px-3 rounded-xl flex items-center justify-between gap-3 cursor-pointer transition ${
                     isSelected ? 'bg-[#C8EFE6]/60 dark:bg-[#005146]/60' : 'hover:bg-[#F6F9F7] dark:hover:bg-[#0D1614]'
                   }`}
@@ -240,7 +354,7 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Webcam Enrollment */}
+        {/* Right: Automatic Hands-Free Webcam Enrollment */}
         <div className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#13201D] border border-[#E3ECE7] dark:border-[#253530] p-6 space-y-5">
           {selectedStudent ? (
             <div className="rounded-2xl bg-[#C8EFE6]/50 dark:bg-[#005146]/50 p-4 flex items-center justify-between gap-4">
@@ -263,7 +377,7 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
             </div>
           ) : (
             <div className="rounded-2xl bg-[#F6F9F7] dark:bg-[#0D1614] p-4 text-sm text-[#42524C] dark:text-[#A6B8B1]">
-              Pilih satu siswa di sebelah kiri sebelum merekam wajah biometrik.
+              Klik salah satu siswa di sebelah kiri — kamera akan menyala dan merekam wajah secara otomatis saat wajah berada di bingkai.
             </div>
           )}
 
@@ -288,37 +402,75 @@ export const FaceEnrollmentView: React.FC<FaceEnrollmentViewProps> = ({
               </div>
             )}
             {cameraOn && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="w-48 h-60 rounded-[36px] border-2 border-[#7ADBC8]/80" />
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-4">
+                <div className="px-3.5 py-1.5 rounded-xl bg-black/65 text-white text-xs font-medium backdrop-blur-sm">
+                  {saving ? 'Menyimpan wajah...' : liveHint}
+                </div>
+                <div
+                  className={`w-48 h-60 rounded-[36px] border-2 transition-colors ${
+                    stabilityStep > 0
+                      ? 'border-[#15803D] shadow-[0_0_0_4px_rgba(21,128,61,0.25)]'
+                      : autoArmed
+                        ? 'border-[#7ADBC8]/85'
+                        : 'border-white/40'
+                  }`}
+                />
+                {autoArmed ? (
+                  <div className="w-48 h-1.5 rounded-full bg-white/20 overflow-hidden">
+                    <div
+                      className="h-full bg-[#7ADBC8] transition-all duration-300"
+                      style={{ width: `${(stabilityStep / REQUIRED_STABLE_FRAMES) * 100}%` }}
+                    />
+                  </div>
+                ) : (
+                  <div className="h-1.5" />
+                )}
               </div>
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {selectedStudent?.faceEnrolled && !autoArmed && (
+              <button
+                type="button"
+                onClick={() => {
+                  resetStability();
+                  setAutoArmed(true);
+                  setLiveHint('Mendeteksi wajah untuk rekam ulang otomatis...');
+                  if (!cameraOn) startCamera();
+                }}
+                className="flex-1 px-4 py-3 rounded-xl bg-[#D96B27] hover:bg-[#c55e1e] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Rekam Ulang Otomatis
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={selectNextUnenrolled}
+              className="flex-1 px-4 py-3 rounded-xl bg-[#0F6B5E] hover:bg-[#0c594e] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <UserCheck className="w-4 h-4" />
+              Siswa Belum Terekam Berikutnya
+            </button>
+
             {cameraOn ? (
-              <>
-                <button
-                  onClick={handleCaptureAndEnroll}
-                  disabled={!selectedStudent || saving}
-                  className="flex-1 px-5 py-3 rounded-xl bg-[#0F6B5E] hover:bg-[#0c594e] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  <ScanFace className="w-4 h-4" />
-                  {saving ? 'Menyimpan...' : 'Rekam & Simpan Wajah'}
-                </button>
-                <button
-                  onClick={stopCamera}
-                  className="px-4 py-3 rounded-xl border border-[#E3ECE7] dark:border-[#253530] text-sm font-semibold cursor-pointer"
-                >
-                  Tutup
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={stopCamera}
+                className="px-4 py-3 rounded-xl border border-[#E3ECE7] dark:border-[#253530] text-xs font-semibold cursor-pointer"
+              >
+                Matikan Kamera
+              </button>
             ) : (
               <button
+                type="button"
                 onClick={startCamera}
-                className="w-full px-5 py-3 rounded-xl bg-[#0F6B5E] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="px-4 py-3 rounded-xl border border-[#E3ECE7] dark:border-[#253530] text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
               >
                 <Camera className="w-4 h-4" />
-                Buka Webcam Perekaman
+                Buka Kamera
               </button>
             )}
           </div>

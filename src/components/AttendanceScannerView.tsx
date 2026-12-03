@@ -6,13 +6,17 @@ import {
   MapPin,
   QrCode,
   RefreshCw,
-  ScanFace,
   ShieldCheck,
   UserCheck,
   VideoOff,
 } from 'lucide-react';
 import { playAttendanceSuccessSound, playWarningSound } from '../lib/audio';
-import { captureFaceFromVideo, findBestFaceMatch, normalizeImageSrc } from '../lib/face';
+import {
+  captureFaceFromVideo,
+  detectLiveFaceInVideo,
+  findBestFaceMatch,
+  normalizeImageSrc,
+} from '../lib/face';
 import { calculateDistanceMeters, getCurrentGeoLocation } from '../lib/geo';
 import {
   evaluateAttendancePunctuality,
@@ -46,12 +50,15 @@ export const AttendanceScannerView: React.FC<AttendanceScannerViewProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const zxingControlsRef = useRef<{ stop: () => void } | null>(null);
+  const scanCooldownRef = useRef<Map<string, number>>(new Map());
+  const processingRef = useRef(false);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [scanMode, setScanMode] = useState<'FACE' | 'BARCODE'>('FACE');
   const [directionMode, setDirectionMode] = useState<'AUTO' | 'DATANG' | 'PULANG'>('AUTO');
   const [manualStudentId, setManualStudentId] = useState('');
   const [barcodeInput, setBarcodeInput] = useState('');
+  const [liveStatus, setLiveStatus] = useState('Arahkan wajah ke bingkai oval untuk presensi otomatis');
   const [geoState, setGeoState] = useState<{
     lat: number;
     lng: number;
@@ -186,7 +193,11 @@ export const AttendanceScannerView: React.FC<AttendanceScannerViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scanMode]);
 
-  useEffect(() => () => stopCamera(), []);
+  useEffect(() => {
+    startCamera();
+    return () => stopCamera();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const resolveEffectiveDirection = (existing?: AttendanceRecord): 'DATANG' | 'PULANG' => {
     if (directionMode === 'DATANG' || directionMode === 'PULANG') return directionMode;
@@ -309,38 +320,66 @@ export const AttendanceScannerView: React.FC<AttendanceScannerViewProps> = ({
     }
   };
 
-  const handleFaceScan = async () => {
-    if (!videoRef.current || !cameraActive) {
-      setFeedback({ type: 'error', message: 'Nyalakan webcam terlebih dahulu.' });
-      return;
-    }
-    if (enrolledStudents.length === 0) {
-      setFeedback({ type: 'error', message: 'Belum ada siswa dengan wajah biometrik terekam.' });
-      return;
-    }
-    setProcessing(true);
-    setFeedback({ type: 'info', message: 'Memindai & mencocokkan wajah dengan database biometrik...' });
-    try {
-      const { faceEmbedding } = await captureFaceFromVideo(videoRef.current);
-      const match = await findBestFaceMatch(faceEmbedding, enrolledStudents, 0.76);
-      setProcessing(false);
-      if (!match) {
-        playWarningSound();
-        setFeedback({
-          type: 'error',
-          message: 'Wajah belum cocok dengan data terdaftar. Pastikan pencahayaan cukup atau gunakan Barcode Kartu Pelajar.',
-        });
+  // Continuous automatic face detection & matching loop (no manual scan button)
+  useEffect(() => {
+    if (!cameraActive || scanMode !== 'FACE') return;
+
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      if (cancelled || processingRef.current || !videoRef.current) return;
+      if (enrolledStudents.length === 0) {
+        setLiveStatus('Belum ada wajah siswa terekam di database');
         return;
       }
-      await recordAttendanceForStudent(match.student, match.score, `Webcam Face (${Math.round(match.score * 100)}%)`);
-    } catch (err) {
-      setProcessing(false);
-      setFeedback({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Gagal memindai wajah.',
-      });
-    }
-  };
+
+      const detection = await detectLiveFaceInVideo(videoRef.current);
+      if (cancelled) return;
+
+      if (!detection.detected || !detection.centered) {
+        setLiveStatus(detection.reason);
+        return;
+      }
+
+      processingRef.current = true;
+      setLiveStatus('Wajah terdeteksi — mencocokkan otomatis...');
+      try {
+        const { faceEmbedding } = await captureFaceFromVideo(videoRef.current);
+        const match = await findBestFaceMatch(faceEmbedding, enrolledStudents, 0.78);
+        if (cancelled) return;
+
+        if (!match) {
+          setLiveStatus('Wajah belum cocok — posisikan wajah lebih jelas');
+          return;
+        }
+
+        const lastScanAt = scanCooldownRef.current.get(match.student.id) || 0;
+        if (Date.now() - lastScanAt < 15000) {
+          setLiveStatus(`${match.student.fullName} baru saja dipindai`);
+          return;
+        }
+
+        scanCooldownRef.current.set(match.student.id, Date.now());
+        await recordAttendanceForStudent(
+          match.student,
+          match.score,
+          `Webcam Face Otomatis (${Math.round(match.score * 100)}%)`
+        );
+        if (!cancelled) {
+          setLiveStatus(`Tercatat: ${match.student.fullName} (${match.student.className})`);
+        }
+      } catch {
+        // Ignore transient frame errors during continuous scanning
+      } finally {
+        processingRef.current = false;
+      }
+    }, 750);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraActive, scanMode, enrolledStudents, directionMode, geoState.withinRadius, geoState.distance, attendanceRecords]);
 
   const handleBarcodeMatch = async (code: string) => {
     const clean = code.trim();
@@ -440,8 +479,14 @@ export const AttendanceScannerView: React.FC<AttendanceScannerViewProps> = ({
                 </div>
               )}
               {cameraActive && scanMode === 'FACE' && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                  <div className="w-52 h-64 rounded-[36px] border-2 border-[#7ADBC8]/80" />
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-4">
+                  <div className="px-3.5 py-1.5 rounded-xl bg-black/65 text-white text-xs font-medium backdrop-blur-sm">
+                    {liveStatus}
+                  </div>
+                  <div className="w-52 h-64 rounded-[36px] border-2 border-[#7ADBC8]/85" />
+                  <div className="text-[11px] text-white/80 bg-black/50 px-3 py-1 rounded-lg">
+                    Pemindaian wajah otomatis aktif
+                  </div>
                 </div>
               )}
             </div>
@@ -457,24 +502,12 @@ export const AttendanceScannerView: React.FC<AttendanceScannerViewProps> = ({
                   Buka Kamera
                 </button>
               ) : (
-                <>
-                  {scanMode === 'FACE' && (
-                    <button
-                      onClick={handleFaceScan}
-                      disabled={processing}
-                      className="flex-1 px-5 py-3 rounded-xl bg-[#0F6B5E] hover:bg-[#0c594e] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                    >
-                      <ScanFace className="w-4 h-4" />
-                      {processing ? 'Mencocokkan Wajah...' : 'Pindai & Catat Presensi'}
-                    </button>
-                  )}
-                  <button
-                    onClick={stopCamera}
-                    className="px-4 py-3 rounded-xl border border-[#E3ECE7] dark:border-[#253530] text-sm font-semibold cursor-pointer"
-                  >
-                    Matikan Kamera
-                  </button>
-                </>
+                <button
+                  onClick={stopCamera}
+                  className="px-4 py-3 rounded-xl border border-[#E3ECE7] dark:border-[#253530] text-sm font-semibold cursor-pointer"
+                >
+                  Matikan Kamera
+                </button>
               )}
             </div>
 
